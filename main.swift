@@ -18,6 +18,8 @@ let refreshInterval: TimeInterval = 3 * 60 * 60
 let retryInterval: TimeInterval = 5 * 60
 let dashboardURL = URL(string: "https://dashboard.stripe.com/billing/revenue")!
 let menuBarTextKey = "menuBarText"
+let keyboardLightDuration: TimeInterval = 15 * 60
+let keyboardLightAutoKey = "keyboardLightAutoBrightness"
 let zeroDecimalCurrencies: Set<String> = [
     "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga",
     "pyg", "rwf", "ugx", "vnd", "vuv", "xaf", "xof", "xpf",
@@ -305,6 +307,50 @@ func formatMoney(_ amount: Double, _ currency: String, fractionDigits: Int) -> S
     return formatter.string(from: amount as NSNumber) ?? "\(amount)"
 }
 
+// MARK: - Keyboard backlight
+
+/// The parts of CoreBrightness's private KeyboardBrightnessClient used here;
+/// macOS has no public API for the keyboard backlight. Every method is optional
+/// so that a call returns nil, rather than crashing, if an OS update removes it.
+@objc protocol KeyboardBrightnessClient {
+    @objc optional func copyKeyboardBacklightIDs() -> [NSNumber]
+    @objc optional func isKeyboardBuiltIn(_ keyboard: UInt64) -> Bool
+    @objc optional func isAutoBrightnessEnabled(forKeyboard keyboard: UInt64) -> Bool
+    @objc optional func enableAutoBrightness(_ enabled: Bool, forKeyboard keyboard: UInt64) -> Bool
+    @objc optional func setBrightness(_ brightness: Float, forKeyboard keyboard: UInt64) -> Bool
+    @objc optional func suspendIdleDimming(_ suspended: Bool, forKeyboard keyboard: UInt64) -> Bool
+}
+
+/// The built-in keyboard's backlight; nil on a Mac without one.
+struct KeyboardBacklight {
+    let client: KeyboardBrightnessClient
+    let keyboard: UInt64
+
+    init?() {
+        dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY)
+        guard let type = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type else { return nil }
+        // The class doesn't declare conformance to our protocol, so a checked cast would fail.
+        let client = unsafeBitCast(type.init(), to: KeyboardBrightnessClient.self)
+        guard let keyboard = client.copyKeyboardBacklightIDs?().map(\.uint64Value)
+            .first(where: { client.isKeyboardBuiltIn?($0) == true }) else { return nil }
+        self.client = client
+        self.keyboard = keyboard
+    }
+
+    var autoBrightness: Bool {
+        client.isAutoBrightnessEnabled?(forKeyboard: keyboard) ?? false
+    }
+
+    /// On is full brightness that holds while the keys are idle; pass
+    /// `autoBrightness: false` with it so it also holds in a bright room.
+    /// These settings are system-wide and outlive the app.
+    func set(on: Bool, autoBrightness: Bool) {
+        _ = client.suspendIdleDimming?(on, forKeyboard: keyboard)
+        _ = client.enableAutoBrightness?(autoBrightness, forKeyboard: keyboard)
+        _ = client.setBrightness?(on ? 1 : 0, forKeyboard: keyboard)
+    }
+}
+
 // MARK: - Menu bar
 
 @MainActor
@@ -314,9 +360,15 @@ final class MenuBarController: NSObject {
     var lastError: Error?
     var lastAttempt: Date?
     var loading = false
+    let keyboardLight = KeyboardBacklight()
+    var keyboardLightEnd: Date?
+    var keyboardLightTimer: Timer?
 
     override init() {
         super.init()
+        stopKeyboardLight()  // in case a previous instance died with the light on
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(checkKeyboardLight), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(stopKeyboardLight), name: NSApplication.willTerminateNotification, object: nil)
         render()
         Timer.scheduledTimer(timeInterval: retryInterval, target: self, selector: #selector(refreshIfDue), userInfo: nil, repeats: true)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshIfDue), name: NSWorkspace.didWakeNotification, object: nil)
@@ -387,6 +439,40 @@ final class MenuBarController: NSObject {
         render()
     }
 
+    @objc func toggleKeyboardLight() {
+        guard let keyboardLight else { return }
+        guard keyboardLightEnd == nil else { return stopKeyboardLight() }
+        // Saved to disk so the next launch can undo all this if the app dies with the light on.
+        UserDefaults.standard.set(keyboardLight.autoBrightness, forKey: keyboardLightAutoKey)
+        keyboardLight.set(on: true, autoBrightness: false)
+        keyboardLightEnd = Date().addingTimeInterval(keyboardLightDuration)
+        checkKeyboardLight()
+        render()
+    }
+
+    /// Turns the light off once its time is up. Also runs on wake, because
+    /// timers stall while the Mac sleeps.
+    @objc func checkKeyboardLight() {
+        guard let end = keyboardLightEnd else { return }
+        keyboardLightTimer?.invalidate()
+        if end > Date() {
+            keyboardLightTimer = Timer.scheduledTimer(timeInterval: end.timeIntervalSinceNow, target: self, selector: #selector(checkKeyboardLight), userInfo: nil, repeats: false)
+        } else {
+            stopKeyboardLight()
+        }
+    }
+
+    /// Turns the light off and restores the auto-brightness setting saved when
+    /// it was turned on. Does nothing if we didn't turn it on.
+    @objc func stopKeyboardLight() {
+        keyboardLightTimer?.invalidate()
+        keyboardLightEnd = nil
+        guard let autoBrightness = UserDefaults.standard.object(forKey: keyboardLightAutoKey) as? Bool else { return }
+        keyboardLight?.set(on: false, autoBrightness: autoBrightness)
+        UserDefaults.standard.removeObject(forKey: keyboardLightAutoKey)
+        render()
+    }
+
     func render() {
         var title = menuBarText
         if title.isEmpty {
@@ -423,9 +509,24 @@ final class MenuBarController: NSObject {
         if !menuBarText.isEmpty {
             menu.addItem(action("Clear Menu Bar Text", #selector(clearMenuBarText), key: ""))
         }
+        menu.addItem(miscItem())
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
+    }
+
+    private func miscItem() -> NSMenuItem {
+        let light = action("Keyboard Light for \(Int(keyboardLightDuration / 60)) Minutes", #selector(toggleKeyboardLight), key: "")
+        if let end = keyboardLightEnd {
+            light.title = "Keyboard Light On Until \(end.formatted(date: .omitted, time: .shortened))"
+            light.state = .on
+        }
+        light.isEnabled = keyboardLight != nil
+        let item = info("Misc")
+        item.submenu = NSMenu()
+        item.submenu?.autoenablesItems = false
+        item.submenu?.addItem(light)
+        return item
     }
 
     private func info(_ title: String) -> NSMenuItem {

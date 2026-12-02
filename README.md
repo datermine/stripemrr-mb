@@ -6,6 +6,8 @@ Clicking the number shows MRR, ARR, subscription count, last update time, **Refr
 
 To keep the number off-screen (e.g. while screen sharing), choose **Set Menu Bar Text…** and enter any text or emoji. The menu bar shows that instead, and the numbers stay visible in the menu when you click it. **Clear Menu Bar Text** brings the number back. The setting persists across restarts.
 
+**Misc ▸ Keyboard Light for 15 Minutes** turns the built-in keyboard's backlight on at full brightness, then switches it off 15 minutes later. Choose it again (it shows a checkmark and the end time) to switch it off sooner; quitting the app also switches it off. While it's on, the system's idle dimming and automatic brightness are paused so the keys stay lit, and both are put back afterwards. macOS has no public API for the backlight, so this uses the private CoreBrightness framework and a macOS update could break it. The item is greyed out when no backlit built-in keyboard is found.
+
 ## How MRR is computed
 
 Stripe has no API endpoint for the Billing overview's MRR figure, so it's computed from subscriptions the way Stripe describes it:
